@@ -75,21 +75,50 @@ Plan: 36 to add, 0 to change, 0 to destroy.
 
 <!-- 基礎・実装・発展1・発展2の順に進め、できたところまで書いて提出します。 -->
 
-- どこまで進んだか：基礎 / 実装 / 発展1 / 発展2
-- やったこと：
+- どこまで進んだか：基礎
+- やったこと：STEP 5 までデプロイ・動作確認したチャットアプリについて、ログからの実測値確認、公開範囲の整理、`terraform state list` によるリソース構成の対応づけ、および Amazon Bedrock（Nova Lite）の月額推論コストの試算を行った。
 - 基礎の記録（動作・公開範囲・構成・月額試算。実装・発展1・発展2 は下の欄に書きます）：
+  - **動作**：
+    - 実行時刻：2026-12-01T15:13:42Z
+    - 使用モデル：`us.amazon.nova-lite-v1:0`
+    - トークン数：入力 3 tokens / 出力 38 tokens（合計 41 tokens）
+    - 実行時間：`Duration: 3116.67 ms`（コールドスタート `Init Duration: 296.63 ms` を含む）、メモリ使用量：90 MB / 128 MB
+  - **公開範囲**：
+    - 画面（CloudFront）：URL を知っていればログイン画面自体は開けるが、サインアップ機能はなく、`allowed_emails` で Cognito に事前登録されたユーザーしかログインできない。
+    - API（API Gateway）：Cognito の認証トークンがないアクセスは `401 Unauthorized` で拒否され、Lambda は実行されない。
+  - **構成**：
+    - 画面の配信（CDN）：`aws_cloudfront_distribution.website`
+    - 画面ファイルの保存：`aws_s3_bucket.website`、`aws_s3_object.frontend_files`、`aws_s3_object.config_js`、`aws_s3_object.index_html`
+    - 利用者の認証：`aws_cognito_user_pool.main`、`aws_cognito_user_pool_client.main`、`aws_cognito_user.allowed`
+    - API の入口：`aws_api_gateway_rest_api.chat`、`aws_api_gateway_stage.prod`、`aws_api_gateway_integration.chat_post` など
+    - アプリの処理・回答生成・ログ：`aws_lambda_function.chat`、`aws_iam_role_policy.chat_lambda_bedrock`、`aws_cloudwatch_log_group.chat_lambda`
+  - **月額試算**：
+    - 前提：利用者 100 人 × 1 日 10 回 × 20 日 ＝ 月間 20,000 回の質問。1 回あたりのトークン数は実測値（入力 3 tokens、出力 38 tokens）を使用。
+    - 単価（Amazon Nova Lite / us-east-1 オンデマンド）：入力 $0.06 / 100万トークン、出力 $0.24 / 100万トークン。
+    - 計算式：20,000 回 ×（3 × $0.06 + 38 × $0.24）÷ 1,000,000 ＝ **$0.186 / 月（約 28 円）**
+    - 補足：実際のチャットでは過去の会話履歴も毎回の入力トークンに加算されるためこれより増加する。また、無料利用枠を超える場合は Lambda・API Gateway・CloudFront・S3・CloudWatch Logs の利用料が別途発生する。
 - AI ツールを使った箇所と、自分で確かめた範囲：
-- 気づき・疑問：
+  - AI ツールを使った箇所：月額試算の計算式の整理および構成リソースの役割ごとの分類整理に AI を活用した。
+  - 自分で確かめた範囲：`terraform state list` による実リソースの確認、CloudWatch Logs の実測トークン数・実行時間の確認、および AWS 公式料金ページでの単価確認は自分で行った。
+- 気づき・疑問：テキストのみの短いやりとりであれば Bedrock の推論コスト自体は月間 2 万回でも数十円程度と非常に安価に抑えられる一方、会話履歴が長くなった場合の入力トークン増加や、周辺インフラ（API Gateway / CloudFront 等）の課金体系も含めて設計する必要があると感じた。
 
 ### 実装 の記録
 
-<!-- 実装まで進んだら書きます。 -->
-
-- 変更したところと理由：
-- plan の差分（最後の行と、変わるリソース）：
-- 変更の前後の結果（同じ質問での違い）：
-- 戻し方と、戻した結果：
-
+- **変更理由**：応答速度およびトークン消費量・コストの違いを比較検証するため、使用モデルを標準の `us.amazon.nova-lite-v1:0` からより軽量・高速な `us.amazon.nova-micro-v1:0` へ変更した。
+- **変更箇所**：`simplechat/terraform/terraform.tfvars` の `model_id` を `"us.amazon.nova-micro-v1:0"` に変更。
+- **plan の差分**：
+  - 最終行：`Plan: 0 to add, 1 to change, 0 to destroy.`
+  - 差分内容：`aws_lambda_function.chat` がインプレース更新（`update in-place`）となり、環境変数 `MODEL_ID` のみが `"us.amazon.nova-lite-v1:0" -> "us.amazon.nova-micro-v1:0"` に変更されることを確認した（リソースの削除や再作成はなし）。
+- **再デプロイ後の動作結果（ログの実測値）**：
+  - 実行時刻：`2026-12-01T15:38:02Z`
+  - 使用モデル：`us.amazon.nova-micro-v1:0`
+  - トークン数：入力 2 tokens / 出力 37 tokens（合計 39 tokens）
+  - 実行時間：`Duration: 2627.01 ms`（コールドスタート `Init Duration: 364.24 ms` を含む）、メモリ使用量：90 MB / 128 MB
+  - 比較所感：同じ「こんにちは」の送信に対して、変更前（Nova Lite：`Duration: 3116.67 ms`）よりも短い実行時間で自然な日本語の応答が返ることを確認した。
+- **戻し方と確認結果**：
+  - `terraform.tfvars` の `model_id` を元の `"us.amazon.nova-lite-v1:0"` に書き直して保存した。
+  - `terraform plan -out=day7.tfplan` で `Plan: 0 to add, 1 to change, 0 to destroy.`（`MODEL_ID` が `nova-lite` に戻る差分のみ）であることを確認し、`terraform apply day7.tfplan` を実行して元の状態へ復元した。
+  
 ### 発展1 の記録
 
 <!-- 発展1 まで進んだら書きます。API キーは書きません。 -->
